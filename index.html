@@ -381,10 +381,16 @@
 
     async function tryUnlock(pwd, silent = false) {
       const errEl = document.getElementById('lock-err');
+      const btn = document.getElementById('unlock-btn');
       errEl.textContent = '';
+      if (!silent) {
+        btn.disabled = true;
+        btn.textContent = '正在解密...';
+      }
       try {
         if (!cachedVault) {
           const res = await fetch('vault.json?t=' + Date.now());
+          if (!res.ok) throw new Error('HTTP ' + res.status);
           cachedVault = await res.json();
         }
         const posts = await decryptVault(cachedVault, pwd);
@@ -392,9 +398,18 @@
         document.getElementById('lock-screen').style.display = 'none';
         document.getElementById('app').style.display = 'block';
         renderPosts(posts);
-      } catch {
-        if (!silent) errEl.textContent = '密码不对，请重新输入';
+      } catch (e) {
+        if (!silent) {
+          errEl.textContent = (e && e.message && e.message.startsWith('HTTP'))
+            ? ('加载失败（' + e.message + '），请稍后刷新重试')
+            : '密码不对，请重新输入';
+        }
         localStorage.removeItem(PWD_KEY);
+      } finally {
+        if (!silent) {
+          btn.disabled = false;
+          btn.textContent = '解锁进入';
+        }
       }
     }
 
