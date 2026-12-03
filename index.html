@@ -243,6 +243,28 @@
         <button class="lock-btn" id="relock-btn">🔒 锁定</button>
       </div>
     </header>
+
+    <div class="card" id="live-clip-card" style="margin-bottom:16px;border:1.5px solid #ffd5df;background:#fff;">
+      <div class="card-top" style="margin-bottom:8px;">
+        <span class="badge" style="background:#ffeaf0;color:#d61f4d;">⚡ 客服实时粘贴板（电脑贴 → 手机秒同步）</span>
+        <button class="done-btn" id="clip-cfg-toggle" style="font-size:12px;padding:4px 9px;">⚙️ 写入密钥</button>
+      </div>
+      <div id="clip-cfg-panel" style="display:none;margin-bottom:10px;padding:10px;background:#f7f8fa;border-radius:10px;font-size:12px;color:#555;">
+        <div style="margin-bottom:6px;">仅需在<strong>发送端（电脑）</strong>粘贴一次 GitHub Token（只保存在本机浏览器，绝不上传）：手机端无需配置即可直接读取复制！</div>
+        <div style="display:flex;gap:6px;">
+          <input id="clip-token-input" type="password" placeholder="粘贴 GitHub Token（ghp_...）" style="flex:1;padding:8px 10px;border:1px solid #ddd;border-radius:8px;font-size:13px;" />
+          <button id="clip-token-save" class="copy-btn copy-all" style="padding:8px 14px;font-size:13px;">保存</button>
+        </div>
+      </div>
+      <textarea id="clip-textarea" rows="4" placeholder="电脑端把客服回复粘贴到这里点「同步到手机」；手机端直接点「一键复制」即可回复客户..." style="width:100%;box-sizing:border-box;padding:10px 12px;border:1.5px solid #e6e8ee;border-radius:12px;font-size:14px;line-height:1.55;resize:vertical;font-family:inherit;background:#fafbfc;color:#161823;"></textarea>
+      <div id="clip-status" style="font-size:12px;color:#8a8b91;margin:6px 2px 10px;">就绪 · 点击「刷新读取」拉取最新内容</div>
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;">
+        <button class="copy-btn copy-title" id="clip-push-btn" style="padding:11px 6px;font-size:13px;">⬆️ 同步到手机</button>
+        <button class="copy-btn copy-tags" id="clip-pull-btn" style="padding:11px 6px;font-size:13px;">🔄 刷新读取</button>
+        <button class="copy-btn copy-all" id="clip-copy-btn" style="padding:11px 6px;font-size:13px;">📋 一键复制</button>
+      </div>
+    </div>
+
     <div id="list"></div>
   </div>
 
@@ -254,7 +276,114 @@
   <script>
     const DONE_KEY = 'tiktok_done_posts_v1';
     const PWD_KEY = 'tiktok_board_pwd_v1';
+    const CLIP_TOKEN_KEY = 'tiktok_clip_gh_token_v1';
+    const CLIP_API = 'https://api.github.com/repos/h17388659011-svg/tiktok-copy-board/contents/clip.enc.json';
     let cachedVault = null;
+    let currentPwd = '';
+
+    function bytesToB64(bytes) {
+      let bin = '';
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin);
+    }
+
+    async function encryptClipText(text, password) {
+      const enc = new TextEncoder();
+      const salt = crypto.getRandomValues(new Uint8Array(16));
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const keyMaterial = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveKey']);
+      const key = await crypto.subtle.deriveKey(
+        { name: 'PBKDF2', salt, iterations: 50000, hash: 'SHA-256' },
+        keyMaterial,
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['encrypt']
+      );
+      const ctBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(JSON.stringify({ text, updatedAt: new Date().toISOString() })));
+      return {
+        iter: 50000,
+        salt: bytesToB64(salt),
+        iv: bytesToB64(iv),
+        ct: bytesToB64(new Uint8Array(ctBuf))
+      };
+    }
+
+    async function pullClip(silent = false) {
+      const st = document.getElementById('clip-status');
+      const ta = document.getElementById('clip-textarea');
+      if (!silent) st.textContent = '正在读取最新内容...';
+      try {
+        const token = localStorage.getItem(CLIP_TOKEN_KEY) || '';
+        const headers = { 'Accept': 'application/vnd.github+json' };
+        if (token) headers['Authorization'] = 'Bearer ' + token;
+        const res = await fetch(CLIP_API + '?t=' + Date.now(), { headers, cache: 'no-store' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        const raw = atob((data.content || '').replace(/\n/g, ''));
+        const obj = JSON.parse(raw || '{}');
+        if (!obj.ct) {
+          st.textContent = '粘贴板目前为空 · 电脑端贴入内容点「同步到手机」即可';
+          return;
+        }
+        const plain = await decryptVault(obj, currentPwd);
+        ta.value = plain.text || '';
+        const t = plain.updatedAt ? new Date(plain.updatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '';
+        st.textContent = '已同步最新内容' + (t ? '（' + t + '）' : '') + ' · 点右侧「一键复制」';
+        if (!silent) showToast('已读取最新回复 ✓');
+      } catch (e) {
+        st.textContent = '读取失败：' + (e.message || e);
+      }
+    }
+
+    async function pushClip() {
+      const st = document.getElementById('clip-status');
+      const ta = document.getElementById('clip-textarea');
+      const token = (localStorage.getItem(CLIP_TOKEN_KEY) || '').trim();
+      if (!token) {
+        document.getElementById('clip-cfg-panel').style.display = 'block';
+        st.textContent = '请先点击右上角「⚙️ 写入密钥」贴一次 GitHub Token（仅电脑端需配置一次）';
+        return;
+      }
+      const text = ta.value.trim();
+      if (!text) {
+        showToast('先在框里粘贴回复内容再同步哦');
+        return;
+      }
+      st.textContent = '正在加密同步...';
+      try {
+        // Fetch latest SHA
+        const getRes = await fetch(CLIP_API + '?t=' + Date.now(), {
+          headers: { 'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json' },
+          cache: 'no-store'
+        });
+        let sha = undefined;
+        if (getRes.ok) {
+          const cur = await getRes.json();
+          sha = cur.sha;
+        }
+        const encObj = await encryptClipText(text, currentPwd);
+        const contentB64 = btoa(JSON.stringify(encObj));
+        const putRes = await fetch(CLIP_API, {
+          method: 'PUT',
+          headers: {
+            'Authorization': 'Bearer ' + token,
+            'Accept': 'application/vnd.github+json',
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            message: 'Sync encrypted live clipboard',
+            content: contentB64,
+            ...(sha ? { sha } : {})
+          })
+        });
+        if (!putRes.ok) throw new Error('HTTP ' + putRes.status);
+        const t = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        st.textContent = '✅ 已加密同步到云端（' + t + '）· 手机端直接点「刷新读取」即可！';
+        showToast('已同步到手机 ✓');
+      } catch (e) {
+        st.textContent = '同步失败：' + (e.message || e);
+      }
+    }
 
     function b64ToBytes(b64) {
       const bin = atob(b64);
@@ -404,10 +533,12 @@
           cachedVault = await res.json();
         }
         const posts = await decryptVault(cachedVault, pwd);
+        currentPwd = pwd;
         localStorage.setItem(PWD_KEY, pwd);
         document.getElementById('lock-screen').style.display = 'none';
         document.getElementById('app').style.display = 'block';
         renderPosts(posts);
+        pullClip(true);
       } catch (e) {
         if (!silent) {
           errEl.textContent = (e && e.message && e.message.startsWith('HTTP'))
@@ -422,6 +553,28 @@
         }
       }
     }
+
+    document.getElementById('clip-cfg-toggle').onclick = () => {
+      const p = document.getElementById('clip-cfg-panel');
+      p.style.display = p.style.display === 'none' ? 'block' : 'none';
+      const saved = localStorage.getItem(CLIP_TOKEN_KEY) || '';
+      if (saved) document.getElementById('clip-token-input').value = saved;
+    };
+    document.getElementById('clip-token-save').onclick = () => {
+      const val = document.getElementById('clip-token-input').value.trim();
+      if (val) {
+        localStorage.setItem(CLIP_TOKEN_KEY, val);
+        document.getElementById('clip-cfg-panel').style.display = 'none';
+        showToast('写入密钥已保存到本机 ✓');
+      }
+    };
+    document.getElementById('clip-push-btn').onclick = () => pushClip();
+    document.getElementById('clip-pull-btn').onclick = () => pullClip(false);
+    document.getElementById('clip-copy-btn').onclick = () => {
+      const v = document.getElementById('clip-textarea').value.trim();
+      if (v) copyText(v, '实时粘贴板内容');
+      else showToast('粘贴板还是空的哦');
+    };
 
     document.getElementById('unlock-btn').onclick = () => {
       const pwd = document.getElementById('pwd-input').value.trim();
