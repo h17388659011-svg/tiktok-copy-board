@@ -224,6 +224,63 @@
       z-index: 999;
     }
     .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+    .toolbar {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-bottom: 14px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 12px;
+      box-shadow: 0 2px 8px rgba(22,24,35,0.03);
+    }
+    .filter-pills { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+    .pill-btn {
+      border: 1px solid var(--border);
+      background: #f7f9fc;
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 700;
+      padding: 8px 6px;
+      border-radius: 10px;
+      cursor: pointer;
+    }
+    .pill-btn.active {
+      background: var(--dark);
+      border-color: var(--dark);
+      color: #fff;
+    }
+    .search-input {
+      width: 100%;
+      padding: 9px 12px;
+      border: 1.5px solid var(--border);
+      border-radius: 10px;
+      font-size: 14px;
+      background: #fafbfc;
+      outline: none;
+    }
+    .search-input:focus { border-color: var(--dark); background: #fff; }
+    .thumb-placeholder {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 11px;
+      color: #9aa3b2;
+      background: #eef2f7;
+    }
+    #load-more-wrap { text-align: center; margin-top: 8px; }
+    .load-more-btn {
+      width: 100%;
+      border: 1.5px solid var(--border);
+      background: #fff;
+      color: var(--dark);
+      font-size: 14px;
+      font-weight: 700;
+      padding: 13px;
+      border-radius: 14px;
+      cursor: pointer;
+    }
   </style>
 </head>
 <body>
@@ -268,7 +325,19 @@
 
     <div id="quick-replies-mount"></div>
 
+    <div class="toolbar" id="toolbar">
+      <div class="filter-pills">
+        <button class="pill-btn active" data-filter="todo" id="flt-todo">待发布</button>
+        <button class="pill-btn" data-filter="all" id="flt-all">全部</button>
+        <button class="pill-btn" data-filter="done" id="flt-done">已发布</button>
+      </div>
+      <input id="search-input" class="search-input" type="search" placeholder="🔍 搜篇号 / 风景 / 美食 / 标题关键词..." />
+    </div>
+
     <div id="list"></div>
+    <div id="load-more-wrap" style="display:none;">
+      <button class="load-more-btn" id="load-more-btn">加载更多...</button>
+    </div>
   </div>
 
   <div id="lightbox" class="lightbox" onclick="this.classList.remove('open')">
@@ -283,8 +352,17 @@
     const CLIP_API = 'https://api.github.com/repos/h17388659011-svg/tiktok-copy-board/contents/clip.enc.json';
     let cachedVault = null;
     let currentPwd = '';
+    let masterCryptoKey = null;
     let autoClipToken = '';
     let lastSyncedText = '';
+    let allPosts = [];
+    let filterMode = 'todo';
+    let searchQuery = '';
+    let visibleLimit = 15;
+    const PAGE_SIZE = 15;
+    const thumbPackCache = new Map();
+    const thumbInFlight = new Map();
+    let thumbObserver = null;
 
     function getClipToken() {
       return (localStorage.getItem(CLIP_TOKEN_KEY) || autoClipToken || '').trim();
@@ -339,7 +417,7 @@
           st.textContent = '剪贴板为空 · 电脑或手机贴入文字点「同步发送」即可互传';
           return;
         }
-        const plain = await decryptVault(obj, currentPwd);
+        const { data: plain } = await decryptVault(obj, currentPwd);
         const newText = plain.text || '';
         // In silent auto-refresh, do not overwrite unsaved user typing
         if (silent && ta.value.trim() && ta.value !== lastSyncedText) return;
@@ -414,24 +492,75 @@
       return arr;
     }
 
-    async function decryptVault(vault, password) {
+    async function deriveMasterKey(password, saltB64, iter) {
       const enc = new TextEncoder();
       const keyMaterial = await crypto.subtle.importKey(
         'raw', enc.encode(password), 'PBKDF2', false, ['deriveKey']
       );
-      const key = await crypto.subtle.deriveKey(
-        { name: 'PBKDF2', salt: b64ToBytes(vault.salt), iterations: vault.iter || 120000, hash: 'SHA-256' },
+      return crypto.subtle.deriveKey(
+        { name: 'PBKDF2', salt: b64ToBytes(saltB64), iterations: iter || 50000, hash: 'SHA-256' },
         keyMaterial,
         { name: 'AES-GCM', length: 256 },
         false,
         ['decrypt']
       );
+    }
+
+    async function decryptWithKey(encObj, key) {
       const plainBuf = await crypto.subtle.decrypt(
-        { name: 'AES-GCM', iv: b64ToBytes(vault.iv) },
+        { name: 'AES-GCM', iv: b64ToBytes(encObj.iv) },
         key,
-        b64ToBytes(vault.ct)
+        b64ToBytes(encObj.ct)
       );
       return JSON.parse(new TextDecoder().decode(plainBuf));
+    }
+
+    async function decryptVault(vault, password) {
+      const key = await deriveMasterKey(password, vault.salt, vault.iter || 120000);
+      const data = await decryptWithKey(vault, key);
+      return { data, key };
+    }
+
+    async function loadThumbPack(packUrl) {
+      if (thumbPackCache.has(packUrl)) return thumbPackCache.get(packUrl);
+      if (thumbInFlight.has(packUrl)) return thumbInFlight.get(packUrl);
+      const p = (async () => {
+        const res = await fetch(packUrl);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const encPack = await res.json();
+        const urls = await decryptWithKey(encPack, masterCryptoKey);
+        thumbPackCache.set(packUrl, urls);
+        thumbInFlight.delete(packUrl);
+        return urls;
+      })().catch((e) => {
+        thumbInFlight.delete(packUrl);
+        throw e;
+      });
+      thumbInFlight.set(packUrl, p);
+      return p;
+    }
+
+    function ensureThumbObserver() {
+      if (thumbObserver) thumbObserver.disconnect();
+      thumbObserver = new IntersectionObserver((entries) => {
+        entries.forEach((entry) => {
+          if (!entry.isIntersecting) return;
+          const grid = entry.target;
+          thumbObserver.unobserve(grid);
+          const packUrl = grid.dataset.pack;
+          if (!packUrl) return;
+          loadThumbPack(packUrl).then((urls) => {
+            grid.innerHTML = urls.map((src, i) => `
+              <div class="thumb-wrap" onclick="openPreview('${src}')">
+                <img src="${src}" alt="图${i+1}" />
+                <span class="thumb-num">${i === 0 ? '封面' : '图' + (i+1)}</span>
+              </div>
+            `).join('');
+          }).catch(() => {
+            grid.innerHTML = '<div style="grid-column:1/-1;font-size:12px;color:#b4690e;padding:8px;">缩略图加载失败，刷新可重试</div>';
+          });
+        });
+      }, { rootMargin: '360px 0px' });
     }
 
     function getDone() {
@@ -479,7 +608,7 @@
       if (!qrItem || !Array.isArray(qrItem.items) || !qrItem.items.length) return;
       const wrap = document.createElement('details');
       wrap.className = 'card';
-      wrap.open = true;
+      wrap.open = false;
       wrap.style.cssText = 'margin-bottom:16px;border:1.5px solid #cfe2ff;background:#fff;';
       wrap.innerHTML = `
         <summary style="cursor:pointer;list-style:none;display:flex;justify-content:space-between;align-items:center;font-weight:800;font-size:15px;color:#12458a;">
@@ -510,22 +639,69 @@
       mount.appendChild(wrap);
     }
 
-    function renderPosts(allItems) {
-      const qrItem = allItems.find(x => x.id === '__quick_replies__');
-      renderQuickReplies(qrItem);
-      const posts = allItems.filter(x => x.id !== '__quick_replies__');
+    function getFilteredPosts() {
       const done = getDone();
-      document.getElementById('count').textContent = `共 ${posts.length} 篇`;
+      const q = searchQuery.trim().toLowerCase();
+      return allPosts.filter((p) => {
+        const isDone = !!done[p.id];
+        if (filterMode === 'todo' && isDone) return false;
+        if (filterMode === 'done' && !isDone) return false;
+        if (q) {
+          const hay = `${p.tag || ''} ${p.title || ''} ${p.body || ''} ${p.hashtags || ''} ${p.zh_note || ''}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+    }
+
+    function updateFilterCounts() {
+      const done = getDone();
+      let doneCount = 0;
+      allPosts.forEach((p) => { if (done[p.id]) doneCount++; });
+      const todoCount = allPosts.length - doneCount;
+      document.getElementById('count').textContent = `待发 ${todoCount} / 共 ${allPosts.length} 篇`;
+      document.getElementById('flt-todo').textContent = `待发布 (${todoCount})`;
+      document.getElementById('flt-all').textContent = `全部 (${allPosts.length})`;
+      document.getElementById('flt-done').textContent = `已发布 (${doneCount})`;
+    }
+
+    function renderVisibleList() {
+      updateFilterCounts();
+      const done = getDone();
+      const filtered = getFilteredPosts();
+      const slice = filtered.slice(0, visibleLimit);
       const list = document.getElementById('list');
       list.innerHTML = '';
+      ensureThumbObserver();
 
-      posts.forEach(p => {
+      if (!slice.length) {
+        list.innerHTML = '<div class="card" style="text-align:center;color:#687082;padding:28px 16px;">当前筛选下暂无篇目 ✨</div>';
+      }
+
+      slice.forEach((p) => {
         const isDone = !!done[p.id];
         const card = document.createElement('div');
         card.className = 'card' + (isDone ? ' is-done' : '');
 
         let thumbsHtml = '';
-        if (Array.isArray(p.images) && p.images.length) {
+        if (p.imgPack && p.imgCount > 0) {
+          const cached = thumbPackCache.get(p.imgPack);
+          if (cached) {
+            thumbsHtml = '<div class="thumb-grid">' + cached.map((src, i) => `
+              <div class="thumb-wrap" onclick="openPreview('${src}')">
+                <img src="${src}" alt="图${i+1}" />
+                <span class="thumb-num">${i === 0 ? '封面' : '图' + (i+1)}</span>
+              </div>
+            `).join('') + '</div>';
+          } else {
+            const ph = Array.from({ length: p.imgCount }, (_, i) => `
+              <div class="thumb-wrap thumb-placeholder">
+                <span class="thumb-num">${i === 0 ? '封面' : '图' + (i+1)}</span>
+              </div>
+            `).join('');
+            thumbsHtml = `<div class="thumb-grid lazy-thumbs" data-pack="${p.imgPack}">${ph}</div>`;
+          }
+        } else if (Array.isArray(p.images) && p.images.length) {
           thumbsHtml = '<div class="thumb-grid">' + p.images.map((src, i) => `
             <div class="thumb-wrap" onclick="openPreview('${src}')">
               <img src="${src}" loading="lazy" alt="图${i+1}" />
@@ -574,10 +750,35 @@
           const map = getDone();
           map[p.id] = !map[p.id];
           setDone(map);
-          renderPosts(posts);
+          renderVisibleList();
         };
+
+        const lazyGrid = card.querySelector('.lazy-thumbs');
+        if (lazyGrid) thumbObserver.observe(lazyGrid);
         list.appendChild(card);
       });
+
+      const moreWrap = document.getElementById('load-more-wrap');
+      const moreBtn = document.getElementById('load-more-btn');
+      const remain = filtered.length - slice.length;
+      if (remain > 0) {
+        moreWrap.style.display = 'block';
+        moreBtn.textContent = `加载更多（还剩 ${remain} 篇）`;
+      } else {
+        moreWrap.style.display = 'none';
+      }
+    }
+
+    function renderPosts(allItems) {
+      const qrItem = allItems.find(x => x.id === '__quick_replies__');
+      renderQuickReplies(qrItem);
+      allPosts = allItems.filter(x => x.id !== '__quick_replies__');
+      const done = getDone();
+      const todoCount = allPosts.filter(p => !done[p.id]).length;
+      filterMode = todoCount > 0 ? 'todo' : 'all';
+      document.querySelectorAll('.pill-btn').forEach(b => b.classList.toggle('active', b.dataset.filter === filterMode));
+      visibleLimit = PAGE_SIZE;
+      renderVisibleList();
     }
 
     async function tryUnlock(pwd, silent = false) {
@@ -594,7 +795,8 @@
           if (!res.ok) throw new Error('HTTP ' + res.status);
           cachedVault = await res.json();
         }
-        const rawItems = await decryptVault(cachedVault, pwd);
+        const { data: rawItems, key } = await decryptVault(cachedVault, pwd);
+        masterCryptoKey = key;
         const cfgItem = rawItems.find(x => x && x.id === '__clip_cfg__');
         autoClipToken = (cfgItem && cfgItem.token) ? cfgItem.token : '';
         const posts = rawItems.filter(x => !x || x.id !== '__clip_cfg__');
@@ -618,6 +820,24 @@
         }
       }
     }
+
+    document.querySelectorAll('.pill-btn').forEach((btn) => {
+      btn.onclick = () => {
+        filterMode = btn.dataset.filter;
+        visibleLimit = PAGE_SIZE;
+        document.querySelectorAll('.pill-btn').forEach(b => b.classList.toggle('active', b === btn));
+        renderVisibleList();
+      };
+    });
+    document.getElementById('search-input').addEventListener('input', (e) => {
+      searchQuery = e.target.value;
+      visibleLimit = PAGE_SIZE;
+      renderVisibleList();
+    });
+    document.getElementById('load-more-btn').onclick = () => {
+      visibleLimit += PAGE_SIZE;
+      renderVisibleList();
+    };
 
     document.getElementById('clip-cfg-toggle').onclick = () => {
       const p = document.getElementById('clip-cfg-panel');
