@@ -235,16 +235,17 @@
       padding: 12px;
       box-shadow: 0 2px 8px rgba(22,24,35,0.03);
     }
-    .filter-pills { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+    .filter-pills { display: flex; flex-wrap: wrap; gap: 6px; }
     .pill-btn {
       border: 1px solid var(--border);
       background: #f7f9fc;
       color: var(--muted);
-      font-size: 13px;
+      font-size: 12.5px;
       font-weight: 700;
-      padding: 8px 6px;
-      border-radius: 10px;
+      padding: 7px 10px;
+      border-radius: 999px;
       cursor: pointer;
+      white-space: nowrap;
     }
     .pill-btn.active {
       background: var(--dark);
@@ -326,12 +327,8 @@
     <div id="quick-replies-mount"></div>
 
     <div class="toolbar" id="toolbar">
-      <div class="filter-pills">
-        <button class="pill-btn active" data-filter="todo" id="flt-todo">待发布</button>
-        <button class="pill-btn" data-filter="all" id="flt-all">全部</button>
-        <button class="pill-btn" data-filter="done" id="flt-done">已发布</button>
-      </div>
-      <input id="search-input" class="search-input" type="search" placeholder="🔍 搜篇号 / 风景 / 美食 / 标题关键词..." />
+      <div class="filter-pills" id="category-pills"></div>
+      <input id="search-input" class="search-input" type="search" placeholder="🔍 搜篇号 / 标题关键词..." />
     </div>
 
     <div id="list"></div>
@@ -356,7 +353,7 @@
     let autoClipToken = '';
     let lastSyncedText = '';
     let allPosts = [];
-    let filterMode = 'todo';
+    let selectedGroup = 'all';
     let searchQuery = '';
     let visibleLimit = 15;
     const PAGE_SIZE = 15;
@@ -639,13 +636,17 @@
       mount.appendChild(wrap);
     }
 
+    function getPostGroup(p) {
+      const m = String(p.id || '').match(/^(\d{2}\.\d{2})/) || String(p.tag || '').match(/\((\d{2}\.\d{2})\)/);
+      const dateStr = m ? m[1] : '其他';
+      const isFood = /美食|food|halal eats|makan|jamuan|kopi/i.test(`${p.tag || ''} ${p.title || ''}`);
+      return `${dateStr}-${isFood ? '美食' : '风景'}`;
+    }
+
     function getFilteredPosts() {
-      const done = getDone();
       const q = searchQuery.trim().toLowerCase();
       return allPosts.filter((p) => {
-        const isDone = !!done[p.id];
-        if (filterMode === 'todo' && isDone) return false;
-        if (filterMode === 'done' && !isDone) return false;
+        if (selectedGroup !== 'all' && getPostGroup(p) !== selectedGroup) return false;
         if (q) {
           const hay = `${p.tag || ''} ${p.title || ''} ${p.body || ''} ${p.hashtags || ''} ${p.zh_note || ''}`.toLowerCase();
           if (!hay.includes(q)) return false;
@@ -654,19 +655,41 @@
       });
     }
 
-    function updateFilterCounts() {
-      const done = getDone();
-      let doneCount = 0;
-      allPosts.forEach((p) => { if (done[p.id]) doneCount++; });
-      const todoCount = allPosts.length - doneCount;
-      document.getElementById('count').textContent = `待发 ${todoCount} / 共 ${allPosts.length} 篇`;
-      document.getElementById('flt-todo').textContent = `待发布 (${todoCount})`;
-      document.getElementById('flt-all').textContent = `全部 (${allPosts.length})`;
-      document.getElementById('flt-done').textContent = `已发布 (${doneCount})`;
+    function renderCategoryPills() {
+      const wrap = document.getElementById('category-pills');
+      const counts = new Map();
+      allPosts.forEach((p) => {
+        const g = getPostGroup(p);
+        counts.set(g, (counts.get(g) || 0) + 1);
+      });
+      // Sort groups newest date first, then 风景 before 美食
+      const groups = Array.from(counts.keys()).sort((a, b) => {
+        const [da, ca] = a.split('-');
+        const [db, cb] = b.split('-');
+        if (da !== db) return db.localeCompare(da);
+        return ca === '风景' ? -1 : 1;
+      });
+      document.getElementById('count').textContent = `共 ${allPosts.length} 篇`;
+      wrap.innerHTML = '';
+
+      const makePill = (val, label) => {
+        const btn = document.createElement('button');
+        btn.className = 'pill-btn' + (selectedGroup === val ? ' active' : '');
+        btn.textContent = label;
+        btn.onclick = () => {
+          selectedGroup = val;
+          visibleLimit = PAGE_SIZE;
+          renderCategoryPills();
+          renderVisibleList();
+        };
+        wrap.appendChild(btn);
+      };
+
+      makePill('all', `全部 (${allPosts.length})`);
+      groups.forEach((g) => makePill(g, `${g} (${counts.get(g)})`));
     }
 
     function renderVisibleList() {
-      updateFilterCounts();
       const done = getDone();
       const filtered = getFilteredPosts();
       const slice = filtered.slice(0, visibleLimit);
@@ -773,11 +796,9 @@
       const qrItem = allItems.find(x => x.id === '__quick_replies__');
       renderQuickReplies(qrItem);
       allPosts = allItems.filter(x => x.id !== '__quick_replies__');
-      const done = getDone();
-      const todoCount = allPosts.filter(p => !done[p.id]).length;
-      filterMode = todoCount > 0 ? 'todo' : 'all';
-      document.querySelectorAll('.pill-btn').forEach(b => b.classList.toggle('active', b.dataset.filter === filterMode));
+      selectedGroup = 'all';
       visibleLimit = PAGE_SIZE;
+      renderCategoryPills();
       renderVisibleList();
     }
 
@@ -821,14 +842,6 @@
       }
     }
 
-    document.querySelectorAll('.pill-btn').forEach((btn) => {
-      btn.onclick = () => {
-        filterMode = btn.dataset.filter;
-        visibleLimit = PAGE_SIZE;
-        document.querySelectorAll('.pill-btn').forEach(b => b.classList.toggle('active', b === btn));
-        renderVisibleList();
-      };
-    });
     document.getElementById('search-input').addEventListener('input', (e) => {
       searchQuery = e.target.value;
       visibleLimit = PAGE_SIZE;
