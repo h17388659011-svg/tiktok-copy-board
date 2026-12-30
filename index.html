@@ -288,7 +288,7 @@
   <div id="lock-screen">
     <h2>🔒 私密复制板</h2>
     <p>请输入专属访问密码（首次验证后本机自动记住）</p>
-    <input id="pwd-input" type="password" placeholder="输入访问密码" autocomplete="current-password" />
+    <input id="pwd-input" type="password" placeholder="输入访问密码" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" />
     <button id="unlock-btn">解锁进入</button>
     <div id="lock-err"></div>
   </div>
@@ -812,11 +812,24 @@
       }
       try {
         if (!cachedVault) {
-          const res = await fetch('vault.json?t=' + Date.now());
+          let res;
+          try {
+            res = await fetch('vault.json?t=' + Date.now(), { cache: 'no-store' });
+          } catch (netErr) {
+            throw new Error('NET:' + (netErr && netErr.message ? netErr.message : '网络请求失败'));
+          }
           if (!res.ok) throw new Error('HTTP ' + res.status);
           cachedVault = await res.json();
         }
-        const { data: rawItems, key } = await decryptVault(cachedVault, pwd);
+        let rawItems, key;
+        try {
+          const dec = await decryptVault(cachedVault, pwd);
+          rawItems = dec.data;
+          key = dec.key;
+        } catch (decErr) {
+          cachedVault = null;
+          throw new Error('PWD:' + (decErr && decErr.name ? decErr.name : 'DecryptError'));
+        }
         masterCryptoKey = key;
         const cfgItem = rawItems.find(x => x && x.id === '__clip_cfg__');
         autoClipToken = (cfgItem && cfgItem.token) ? cfgItem.token : '';
@@ -828,10 +841,15 @@
         renderPosts(posts);
         pullClip(true);
       } catch (e) {
+        const msg = (e && e.message) ? e.message : String(e);
         if (!silent) {
-          errEl.textContent = (e && e.message && e.message.startsWith('HTTP'))
-            ? ('加载失败（' + e.message + '），请稍后刷新重试')
-            : '密码不对，请重新输入';
+          if (msg.startsWith('NET:') || msg.startsWith('HTTP')) {
+            errEl.textContent = '网络加载失败（' + msg + '），请检查手机代理后刷新重试';
+          } else if (msg.startsWith('PWD:')) {
+            errEl.textContent = '密码不对，请核对大小写后重新输入';
+          } else {
+            errEl.textContent = '页面渲染异常：' + msg;
+          }
         }
         localStorage.removeItem(PWD_KEY);
       } finally {
