@@ -522,7 +522,7 @@
       if (thumbPackCache.has(packUrl)) return thumbPackCache.get(packUrl);
       if (thumbInFlight.has(packUrl)) return thumbInFlight.get(packUrl);
       const p = (async () => {
-        const res = await fetch(packUrl);
+        const res = await fetch(packUrl + '?v=2');
         if (!res.ok) throw new Error('HTTP ' + res.status);
         const encPack = await res.json();
         const urls = await decryptWithKey(encPack, masterCryptoKey);
